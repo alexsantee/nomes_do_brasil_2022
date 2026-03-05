@@ -134,7 +134,7 @@ class NameFetcherWithCache(object):
                                for ano, nasc in d.items()]
             else:
                 logger.warning(
-                        f"Informação de ano não disponível em {id_local}" +
+                        f"Informação de ano não disponível em {id_local} " +
                         f"para {tipo_nome} {nome}")
                 nascimentos = []
             nascimentos.sort(reverse=True)
@@ -167,9 +167,9 @@ class NameFetcherWithCache(object):
         URL += f"{nome}?tipo={tipo_nome}&localidade={id_local}"
         logger.debug("request to " + URL)
         r = httpx.get(URL)
-        freqs, homem_mulher = self._processa_requisicao_nome(
+        freqs, homens_mulheres = self._processa_requisicao_nome(
                 r, nome, id_local, tipo_nome)
-        return freqs, homem_mulher
+        return freqs, homens_mulheres
 
     async def _get_many_urls(self, urls, MAX_RETRIES=10):
         """
@@ -321,6 +321,7 @@ class NameFetcherWithCache(object):
         pode levar muito tempo em cidades/regiões grandes portanto limitado
         em MAX_NUM
         """
+        nomes = list(set(nomes))  # duplicate removal
         assert len(nomes) <= MAX_NUM, f"Muitas urls, {len(nomes)} > {MAX_NUM}"
 
         # gera lista de urls para cada nome
@@ -330,17 +331,17 @@ class NameFetcherWithCache(object):
         urls = [url_fmt.format(nome=nome,
                                tipo_nome=tipo_nome,
                                id_local=id_local)
-                for nome, _, _ in nomes]
+                for nome in nomes]
 
         logger.debug("Async batch requests to names page")
         rs = asyncio.run(self._get_many_urls(urls))
 
         result = []
         for i, r in enumerate(rs):
-            nome = nomes[i][0]
-            freqs, homem_mulher = self._processa_requisicao_nome(
+            nome = nomes[i]
+            freqs, homens_mulheres = self._processa_requisicao_nome(
                     r, nome, id_local, tipo_nome)
-            result.append((nome, freqs, homem_mulher))
+            result.append((nome, freqs, homens_mulheres))
 
         return result
 
@@ -397,14 +398,14 @@ class NameFetcherWithCache(object):
                 return nomes
             else:  # se dump simples, solicita da API resto dos dados
                 freqs = self._fetch_todos_nomes_completo(
-                        nomes, id_local, tipo_nome)
+                        [nome for nome, _, _ in nomes], id_local, tipo_nome)
                 nomes = []
-                for nome, freq_list, homem_mulher in freqs:
-                    homem, mulher = homem_mulher
+                for nome, freq_list, homens_mulheres in freqs:
+                    homens, mulheres = homens_mulheres
                     self.cur.execute(
                            "INSERT OR IGNORE INTO " +
                            "generos VALUES(?, ?, ?, ?, ?)",
-                           (id_local, nome, tipo_nome, homem, mulher))
+                           (id_local, nome, tipo_nome, homens, mulheres))
                     for ano, freq in freq_list.items():
                         nomes.append((nome, freq, ano))
                         self.cur.execute(
@@ -441,11 +442,12 @@ class NameFetcherWithCache(object):
             freqs = dict(res)
         # se não estiver no cache baixar dados
         if not res or ano not in freqs.keys():
-            freqs, homem_mulher = self._fetch_nome(nome, id_local, tipo_nome)
-            homem, mulher = homem_mulher
+            freqs, homens_mulheres = self._fetch_nome(nome, id_local, tipo_nome)
+
+            homens, mulheres = homens_mulheres
             self.cur.execute(
                    "INSERT OR IGNORE INTO generos VALUES(?, ?, ?, ?, ?)",
-                   (id_local, nome, tipo_nome, homem, mulher))
+                   (id_local, nome, tipo_nome, homens, mulheres))
             # se baixar não tiver dados anotar para não baixar de novo
             if freqs is None:
                 self.cur.executemany(
