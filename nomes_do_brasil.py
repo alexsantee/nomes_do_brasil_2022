@@ -46,6 +46,22 @@ class NameFetcherWithCache(object):
                 )
             self.con.commit()
 
+        # cria tabela de gênero se nao existir
+        res = self.cur.execute("SELECT name FROM sqlite_master " +
+                               "WHERE type='table' AND name='generos'")
+        if res.fetchone() is None:
+            res = self.cur.execute(
+                """
+                CREATE TABLE 'generos' (
+                'id_local' 'int', 'nome' 'str',
+                'tipo_nome' 'str' CHECK (tipo_nome is 'nome' or
+                                         tipo_nome is 'sobrenome'),
+                'homens' 'int', 'mulheres' 'int',
+                PRIMARY KEY ('id_local', 'nome', 'tipo_nome')
+                )"""
+                )
+            self.con.commit()
+
         # cria tabela de populacoes se nao existir
         res = self.cur.execute("SELECT name FROM sqlite_master " +
                                "WHERE type='table' AND name='populacoes'")
@@ -100,12 +116,18 @@ class NameFetcherWithCache(object):
                                   tipo_nome):
         """
         Da requisição retorna dicionário {ano : frequência} para dado nome
+        E a quantidade de homens e mulheres
         """
         if r.status_code == 200:
             freqs = {}
             data = r.json()
             freqs[2022] = data["frequencia"]
             freq_atual = freqs[2022]
+            homens, mulheres = data["homens"], data["mulheres"]
+            if homens is None and mulheres is not None:
+                homens = freq_atual - mulheres
+            if mulheres is None and homens is not None:
+                mulheres = freq_atual - homens
             if "decadas" in data.keys() and data["decadas"] is not None:
                 nascimentos = [(int(ano), nasc)
                                for d in data["decadas"]
@@ -120,12 +142,13 @@ class NameFetcherWithCache(object):
                 freq_atual = freq_atual-nasc
                 freqs[ano] = freq_atual
         elif r.status_code == 404:
+            homens, mulheres = None, None
             freqs = None
             logger.warning(f"{tipo_nome} {nome} não disponível em {id_local}")
         else:
             raise RuntimeError(str(r.status_code) + " para nome " + nome)
 
-        return freqs
+        return (freqs, (homens, mulheres))
 
     def _fetch_nome(self, nome, id_local=0,
                     tipo_nome="nome"):
@@ -144,8 +167,9 @@ class NameFetcherWithCache(object):
         URL += f"{nome}?tipo={tipo_nome}&localidade={id_local}"
         logger.debug("request to " + URL)
         r = httpx.get(URL)
-        freqs = self._processa_requisicao_nome(r, nome, id_local, tipo_nome)
-        return freqs
+        freqs, homem_mulher = self._processa_requisicao_nome(
+                r, nome, id_local, tipo_nome)
+        return freqs, homem_mulher
 
     async def _get_many_urls(self, urls, MAX_RETRIES=10):
         """
@@ -314,9 +338,9 @@ class NameFetcherWithCache(object):
         result = []
         for i, r in enumerate(rs):
             nome = nomes[i][0]
-            freqs = self._processa_requisicao_nome(r, nome,
-                                                   id_local, tipo_nome)
-            result.append((nome, freqs))
+            freqs, homem_mulher = self._processa_requisicao_nome(
+                    r, nome, id_local, tipo_nome)
+            result.append((nome, freqs, homem_mulher))
 
         return result
 
@@ -349,43 +373,49 @@ class NameFetcherWithCache(object):
             self.cur.execute("INSERT INTO was_dumped " +
                              "VALUES(?,?,?)", (id_local, tipo_nome, 'simples'))
             self.con.commit()
+            tipo_dump = 'simples'
 
             if not todos_anos:  # se apenas 2022 necessário já temos os dados
                 nomes = [(nome, freq, 2022) for nome, freq in nomes]
                 return nomes
-        else:  # se estiver no cache solicita banco de dados
-            if not todos_anos:  # se apenas 2022, qualquer dump é suficiente
-                res = self.cur.execute(
-                        "SELECT nome, frequencia, ano FROM frequencias " +
-                        "WHERE id_local = (?) AND tipo_nome = (?) " +
-                        "AND ano = (?)",
-                        (id_local, tipo_nome, 2022))
-                nomes = res.fetchall()
+
+        if not todos_anos:  # se apenas 2022, qualquer dump é suficiente
+            res = self.cur.execute(
+                    "SELECT nome, frequencia, ano FROM frequencias " +
+                    "WHERE id_local = (?) AND tipo_nome = (?) " +
+                    "AND ano = (?)",
+                    (id_local, tipo_nome, 2022))
+            nomes = res.fetchall()
+            return nomes
+        else:  # para todo ano, dump precisa ser completo
+            res = self.cur.execute(
+                    "SELECT nome, frequencia, ano FROM frequencias " +
+                    "WHERE id_local = (?) AND tipo_nome = (?)",
+                    (id_local, tipo_nome))
+            nomes = res.fetchall()
+            if tipo_dump[0] == 'completo':
                 return nomes
-            else:  # para todo ano, dump precisa ser completo
-                res = self.cur.execute(
-                        "SELECT nome, frequencia, ano FROM frequencias " +
-                        "WHERE id_local = (?) AND tipo_nome = (?)",
-                        (id_local, tipo_nome))
-                nomes = res.fetchall()
-                if tipo_dump[0] == 'completo':
-                    return nomes
-                else:  # se dump simples, solicita da API resto dos dados
-                    freqs = self._fetch_todos_nomes_completo(nomes, id_local,
-                                                             tipo_nome)
-                    nomes = []
-                    for nome, freq_list in freqs:
-                        for ano, freq in freq_list.items():
-                            nomes.append((nome, freq, ano))
-                            self.cur.execute(
-                                    "INSERT OR IGNORE INTO " +
-                                    "frequencias VALUES(?, ?, ?, ?, ?)",
-                                    (id_local, nome, tipo_nome, ano, freq))
-                    self.cur.execute("UPDATE was_dumped SET tipo_dump =" +
-                                     " 'completo' WHERE id_local = (?) AND " +
-                                     "tipo_nome = (?)", (id_local, tipo_nome))
-                    self.con.commit()
-                    return nomes
+            else:  # se dump simples, solicita da API resto dos dados
+                freqs = self._fetch_todos_nomes_completo(
+                        nomes, id_local, tipo_nome)
+                nomes = []
+                for nome, freq_list, homem_mulher in freqs:
+                    homem, mulher = homem_mulher
+                    self.cur.execute(
+                           "INSERT OR IGNORE INTO " +
+                           "generos VALUES(?, ?, ?, ?, ?)",
+                           (id_local, nome, tipo_nome, homem, mulher))
+                    for ano, freq in freq_list.items():
+                        nomes.append((nome, freq, ano))
+                        self.cur.execute(
+                                "INSERT OR IGNORE INTO " +
+                                "frequencias VALUES(?, ?, ?, ?, ?)",
+                                (id_local, nome, tipo_nome, ano, freq))
+                self.cur.execute("UPDATE was_dumped SET tipo_dump =" +
+                                 " 'completo' WHERE id_local = (?) AND " +
+                                 "tipo_nome = (?)", (id_local, tipo_nome))
+                self.con.commit()
+                return nomes
 
     # mortalidade grosseiramente corrige pelo numero de mortes
     def get_frequencia_um_nome(self, nome: str, local: str = "Brasil",
@@ -411,14 +441,17 @@ class NameFetcherWithCache(object):
             freqs = dict(res)
         # se não estiver no cache baixar dados
         if not res or ano not in freqs.keys():
-            freqs = self._fetch_nome(nome, id_local, tipo_nome)
+            freqs, homem_mulher = self._fetch_nome(nome, id_local, tipo_nome)
+            homem, mulher = homem_mulher
+            self.cur.execute(
+                   "INSERT OR IGNORE INTO generos VALUES(?, ?, ?, ?, ?)",
+                   (id_local, nome, tipo_nome, homem, mulher))
             # se baixar não tiver dados anotar para não baixar de novo
             if freqs is None:
                 self.cur.executemany(
                     "INSERT OR IGNORE INTO frequencias VALUES(?, ?, ?, ?, ?)",
                     [(id_local, nome, tipo_nome, ano_censo, None)
                      for ano_censo in self.anos_censo])
-                self.con.commit()
                 freqs = {ano_censo: None for ano_censo in self.anos_censo}
             # se baixar tiver dados salvar no cache
             else:
@@ -429,7 +462,7 @@ class NameFetcherWithCache(object):
                     "INSERT OR IGNORE INTO frequencias VALUES(?, ?, ?, ?, ?)",
                     [(id_local, nome, tipo_nome, ano_censo, freq)
                      for ano_censo, freq in freqs.items()])
-                self.con.commit()
+            self.con.commit()
 
         # se ano indisponível, interpolar
         if freqs[ano] is None:
