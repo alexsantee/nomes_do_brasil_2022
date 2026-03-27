@@ -11,7 +11,13 @@ class NameFetcherWithCache(object):
         self.dbname = dbname
         self.con = sqlite3.connect(self.dbname)
         self.cur = self.con.cursor()
-
+        self.UFS = ["Acre", "Alagoas", "Amapá", "Amazonas", "Bahia", "Ceará",
+                    "Distrito Federal", "Espírito Santo", "Goiás", "Maranhão",
+                    "Mato Grosso", "Mato Grosso do Sul", "Minas Gerais",
+                    "Paraná", "Paraíba", "Pará", "Pernambuco", "Piauí",
+                    "Rio Grande do Norte", "Rio Grande do Sul",
+                    "Rio de Janeiro", "Rondônia", "Roraima", "Santa Catarina",
+                    "Sergipe", "São Paulo", "Tocantins"]
         # preenche tabela de municipios se nao existir
         res = self.cur.execute("SELECT name FROM sqlite_master " +
                                "WHERE type='table' AND name='municipios'")
@@ -112,15 +118,17 @@ class NameFetcherWithCache(object):
             municipios.append(municipio_resumido)
         return municipios
 
-    def _processa_requisicao_nome(self, r: httpx.Request, nome, id_local,
+    def _processa_requisicao_nome(self, r: httpx.Request, id_local,
                                   tipo_nome):
         """
         Da requisição retorna dicionário {ano : frequência} para dado nome
         E a quantidade de homens e mulheres
         """
+        nome = r.url.path.split("/nome/")[1].split("?")[0]
         if r.status_code == 200:
             freqs = {}
             data = r.json()
+            nome = data["nome"]
             freqs[2022] = data["frequencia"]
             freq_atual = freqs[2022]
             homens, mulheres = data["homens"], data["mulheres"]
@@ -148,7 +156,7 @@ class NameFetcherWithCache(object):
         else:
             raise RuntimeError(str(r.status_code) + " para nome " + nome)
 
-        return (freqs, (homens, mulheres))
+        return (nome, freqs, (homens, mulheres))
 
     def _fetch_nome(self, nome, id_local=0,
                     tipo_nome="nome"):
@@ -167,8 +175,8 @@ class NameFetcherWithCache(object):
         URL += f"{nome}?tipo={tipo_nome}&localidade={id_local}"
         logger.debug("request to " + URL)
         r = httpx.get(URL)
-        freqs, homens_mulheres = self._processa_requisicao_nome(
-                r, nome, id_local, tipo_nome)
+        _, freqs, homens_mulheres = self._processa_requisicao_nome(
+                r, id_local, tipo_nome)
         return freqs, homens_mulheres
 
     async def _get_many_urls(self, urls, MAX_RETRIES=10):
@@ -196,9 +204,6 @@ class NameFetcherWithCache(object):
         num_retries = 0
 
         transport = httpx.AsyncHTTPTransport(retries=5)
-        # limits = httpx.Limits(max_keepalive_connections=10,
-        #                       max_connections=50)
-        timeout = httpx.Timeout(timeout=5.0, pool=None)
         event_hooks = {'response': [log_response]}
 
         while len(results) < num_urls and num_retries < MAX_RETRIES:
@@ -206,15 +211,19 @@ class NameFetcherWithCache(object):
                          f"({len(results)}/{num_urls})")
             async with httpx.AsyncClient(
                     transport=transport,
-                    # limits=limits,
-                    timeout=timeout,
                     event_hooks=event_hooks,
                     http2=True) as client:
-
-                async with asyncio.TaskGroup() as tg:
-                    tasks = [tg.create_task(get_with_handling(client, url))
-                             for url in urls]
                 # implicit await
+                url_batches = [urls[i:i+128] for i in range(0, len(urls), 128)]
+                tasks = []
+                for batch in url_batches:
+                    async with asyncio.TaskGroup() as tg:
+                        task_batch = [tg.create_task(
+                            get_with_handling(client, url))
+                                      for url in batch]
+                    # implicit await
+                    tasks.extend(task_batch)
+
             urls = []
             for task in tasks:
                 task_result = task.result()
@@ -315,7 +324,7 @@ class NameFetcherWithCache(object):
         return ufs
 
     def _fetch_todos_nomes_completo(self, nomes, id_local, tipo_nome,
-                                    MAX_NUM=10_000):
+                                    MAX_NUM=10_000, MAX_RETRIES=10):
         """
         Faz requisição de dados temporais de todos os nomes de um local
         pode levar muito tempo em cidades/regiões grandes portanto limitado
@@ -334,16 +343,79 @@ class NameFetcherWithCache(object):
                 for nome in nomes]
 
         logger.debug("Async batch requests to names page")
-        rs = asyncio.run(self._get_many_urls(urls))
+        rs = asyncio.run(self._get_many_urls(urls, MAX_RETRIES))
 
         result = []
         for i, r in enumerate(rs):
-            nome = nomes[i]
-            freqs, homens_mulheres = self._processa_requisicao_nome(
-                    r, nome, id_local, tipo_nome)
+            nome, freqs, homens_mulheres = self._processa_requisicao_nome(
+                    r, id_local, tipo_nome)
             result.append((nome, freqs, homens_mulheres))
 
         return result
+
+    def get_genero_todos_nomes(self, local: str = "Brasil"):
+        """
+        Traz a frequência de todos os nomes de um local dividido por genero
+        (sobrenomes não tem informação de gênero)
+        Requer um dump completo
+        """
+        id_local = self._nome_local_to_id(local)
+        tipo_nome = "nome"
+
+        res = self.cur.execute(
+                "SELECT tipo_dump FROM was_dumped " +
+                "WHERE id_local = (?) and tipo_nome = (?)",
+                (id_local, tipo_nome))
+        tipo_dump = res.fetchone()
+
+        if tipo_dump is None:  # se não estiver no cache solicita da API
+            nomes = self._fetch_todos_nomes(id_local, tipo_nome)
+
+            self.cur.executemany("INSERT OR IGNORE INTO frequencias " +
+                                 "VALUES(?, ?, ?, ?, ?)",
+                                 [(id_local, n[0], tipo_nome, 2022, n[1])
+                                  for n in nomes])
+            self.cur.execute("INSERT INTO was_dumped " +
+                             "VALUES(?,?,?)", (id_local, tipo_nome, 'simples'))
+            self.con.commit()
+            tipo_dump = ('simples',)
+        elif tipo_dump[0] == 'simples':
+            res = self.cur.execute(
+                "SELECT nome, frequencia, ano FROM frequencias " +
+                "WHERE id_local = (?) and tipo_nome = 'nome'",
+                (id_local,))
+            nomes = res.fetchall()
+
+        elif tipo_dump[0] == 'completo':
+            res = self.cur.execute(
+                    "SELECT nome, homens, mulheres FROM generos " +
+                    "WHERE id_local = (?)",
+                    (id_local,))
+            nomes_genero = res.fetchall()
+            return nomes_genero
+
+        # se dump simples, solicita da API resto dos dados
+        freqs = self._fetch_todos_nomes_completo(
+                [nome for nome, _, _ in nomes], id_local, tipo_nome)
+        nomes_genero = []
+        for nome, freq_list, homens_mulheres in freqs:
+            homens, mulheres = homens_mulheres
+            nomes_genero.append((nome, homens, mulheres))
+            self.cur.execute(
+                   "INSERT OR IGNORE INTO " +
+                   "generos VALUES(?, ?, ?, ?, ?)",
+                   (id_local, nome, tipo_nome, homens, mulheres))
+            for ano, freq in freq_list.items():
+                self.cur.execute(
+                        "INSERT OR IGNORE INTO " +
+                        "frequencias VALUES(?, ?, ?, ?, ?)",
+                        (id_local, nome, tipo_nome, ano, freq))
+        self.cur.execute("UPDATE was_dumped SET tipo_dump =" +
+                         " 'completo' WHERE id_local = (?) AND " +
+                         "tipo_nome = (?)", (id_local, tipo_nome))
+        self.con.commit()
+        return nomes_genero
+
 
     def get_frequencia_todos_nomes(self, local: str = "Brasil",
                                    tipo_nome: str = "nome",
@@ -592,18 +664,20 @@ def estuda_taxas_local(db, regiao_local, regiao_global, tipo="nome",
                              nomes_loc[nome], nomes_glob[nome]))
     rel_freq.sort(key=lambda x: x[1], reverse=True)
     name_space = 12
+    out = []
     for nome, taxa, f_loc, f_glo in rel_freq:
         if f_glo >= freq_threshold:  # Evita nomes muito raros
             if taxa >= 1.0:
-                print(f"{tipo} {nome}{" "*(name_space-len(nome))}" +
-                      f" é {taxa:6.3f}x mais comum " +
-                      f"em {regiao_local} que em {regiao_global}" +
-                      f" ({100*f_loc:.4f}/{100*f_glo:.4f})")
+                out.append(f"{tipo} {nome}{" "*(name_space-len(nome))}" +
+                           f" é {taxa:6.3f}x mais comum " +
+                           f"em {regiao_local} que em {regiao_global}" +
+                           f" ({100*f_loc:.4f}/{100*f_glo:.4f})")
             else:
-                print(f"{tipo} {nome}{" "*(name_space-len(nome))}" +
-                      f" é {1/taxa:6.3f}x MENOS comum " +
-                      f"em {regiao_local} que em {regiao_global}" +
-                      f" ({100*f_loc:.4f}/{100*f_glo:.4f})")
+                out.append(f"{tipo} {nome}{" "*(name_space-len(nome))}" +
+                           f" é {1/taxa:6.3f}x MENOS comum " +
+                           f"em {regiao_local} que em {regiao_global}" +
+                           f" ({100*f_loc:.4f}/{100*f_glo:.4f})")
+    return out
 
 
 def estuda_tendencias_tempo(db, local, ano_inicio, ano_fim=2022,
@@ -625,12 +699,14 @@ def estuda_tendencias_tempo(db, local, ano_inicio, ano_fim=2022,
     crescimentos_relativos.sort(key=lambda x: x[1], reverse=True)
 
     name_space = 12
+    out = []
     for nome, taxa, freq, freq_antiga in crescimentos_relativos:
         if freq_antiga > 1e-4:
-            print(f"{tipo} {nome}{" "*(name_space-len(nome))}" +
-                  f" é {taxa:6.3f}x mais comum " +
-                  f"em 2022 que em {ano_inicio} em {local} "
-                  f"({freq:.4f}/{freq_antiga:.4f})")
+            out.append(f"{tipo} {nome}{" "*(name_space-len(nome))}" +
+                       f" é {taxa:6.3f}x mais comum " +
+                       f"em 2022 que em {ano_inicio} em {local} "
+                       f"({freq:.4f}/{freq_antiga:.4f})")
+    return out
 
 
 if __name__ == "__main__":
@@ -639,6 +715,8 @@ if __name__ == "__main__":
     cidade = "Catalão@Goiás"
     print("-- DADOS DE NOME EM DIFERENTES ANOS --")
     estuda_nome_tempo(db, "maria")
+    print("\n-- GENEROS --")
+    generos = db.get_genero_todos_nomes(cidade)
     print("\n-- NOMES LOCAIS --")
     estuda_taxas_local(db, cidade, "Brasil", "nome")
     print("\n-- SOBRENOMES LOCAIS --")
